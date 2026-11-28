@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -13,6 +14,17 @@ logger = logging.getLogger("FalconAI.SemanticMovieEngine")
 
 _model = None
 _EMBEDDINGS_DISABLED = False
+
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+# Modelet provohen me radhë. Mund t'i ndryshosh nga Environment: MOVIE_LLM_MODELS="model1,model2"
+MOVIE_LLM_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "MOVIE_LLM_MODELS", "qwen/qwen3.6-27b,openai/gpt-oss-120b,openai/gpt-oss-20b"
+    ).split(",")
+    if m.strip()
+]
+MOVIE_LLM_TIMEOUT = 15
 
 NOISE_TITLE_PATTERNS = (
     r"\bvs\.?\b",
@@ -76,10 +88,22 @@ TAXONOMY = [
     "class inequality drama",
     "immigrant experience drama",
     "quiet character study",
+    "gifted genius drama",
+    "mathematical genius science drama",
+    "inspirational underdog drama",
+    "workplace drama",
 ]
 
 _TERM_SKIP_WORDS = {
     "and", "the", "of", "in", "to", "a", "an", "for", "with", "style", "story"
+}
+
+# Fjalë që nuk duhet të numërohen kur krahasohet pyetja me etiketat
+_QUERY_STOPWORDS = _TERM_SKIP_WORDS | {
+    "who", "that", "this", "but", "are", "was", "were", "from", "into", "his",
+    "her", "their", "about", "film", "movie", "where", "when", "what", "which",
+    "some", "something", "like", "has", "have", "had", "not", "you", "your",
+    "one", "day", "works", "work", "very", "can", "will", "would", "could",
 }
 
 
@@ -128,19 +152,26 @@ def _cosine_sim_matrix(query_vec, matrix):
 
 def _keyword_taxonomy_fallback(query: str, top_k: int = 3):
     q = (query or "").lower()
-    tokens = set(re.findall(r"\b[a-z]{3,}\b", q))
+    tokens = {t for t in re.findall(r"\b[a-z]{3,}\b", q) if t not in _QUERY_STOPWORDS}
     scored = []
     for label in TAXONOMY:
-        label_tokens = set(re.findall(r"\b[a-z]{3,}\b", label.lower()))
-        overlap = len(tokens & label_tokens)
-        score = 0.2 * overlap
+        label_tokens = {
+            t for t in re.findall(r"\b[a-z]{3,}\b", label.lower()) if t not in _QUERY_STOPWORDS
+        }
+        raw = 0.2 * len(tokens & label_tokens)
         if "internal" in q and ("internal" in label or "grief" in label or "psychological" in label):
-            score += 0.5
+            raw += 0.5
         if ("sits with you" in q or "days afterward" in q) and ("atmospheric" in label or "melancholic" in label):
-            score += 0.4
-        scored.append((label, round(score + 0.1, 3)))
+            raw += 0.4
+        scored.append((label, raw))
+
     scored.sort(key=lambda item: item[1], reverse=True)
-    return scored[:top_k]
+
+    # Asnjë përputhje reale: mos kthe etiketa të rastësishme (p.sh. "internal grief")
+    if not scored or scored[0][1] <= 0:
+        return [("drama", 0.1)]
+
+    return [(label, round(raw + 0.1, 3)) for label, raw in scored[:top_k] if raw > 0]
 
 
 def expand_query_to_search_terms(query: str, top_k: int = 3):
@@ -224,9 +255,9 @@ def _iter_jsonld_items(block):
             yield block
 
 
-def _scrape_tubi(term: str, timeout: int = 4):
-    compact = _compact_tubi_term(term)
-    encoded = urllib.parse.quote(compact)
+def _fetch_tubi_candidates(search_text: str, matched_term: str, timeout: int = 4):
+    """Shkarkon faqen e kërkimit të Tubi për një tekst dhe nxjerr kandidatët."""
+    encoded = urllib.parse.quote(search_text)
     url = f"https://tubitv.com/search/{encoded}"
     candidates = []
 
@@ -250,7 +281,7 @@ def _scrape_tubi(term: str, timeout: int = 4):
                     "title": title,
                     "description": html.unescape(str(item.get("description") or "")).strip(),
                     "url": link,
-                    "matched_term": term,
+                    "matched_term": matched_term,
                     "source": "Tubi JSON-LD",
                 })
 
@@ -264,14 +295,23 @@ def _scrape_tubi(term: str, timeout: int = 4):
                         "title": clean_title,
                         "description": "",
                         "url": f"https://tubitv.com{link}",
-                        "matched_term": term,
+                        "matched_term": matched_term,
                         "source": "Tubi DOM",
                     })
 
     except Exception as exc:
-        logger.warning("[SEMANTIC] Scrape failed for '%s' (%s): %s", term, compact, exc)
+        logger.warning("[SEMANTIC] Scrape failed for '%s': %s", search_text, exc)
 
     return candidates
+
+
+def _scrape_tubi(term: str, timeout: int = 4):
+    return _fetch_tubi_candidates(_compact_tubi_term(term), term, timeout=timeout)
+
+
+def _scrape_tubi_title(title: str, timeout: int = 4):
+    """Kërkon një titull të plotë (jo version të shkurtuar) në Tubi."""
+    return _fetch_tubi_candidates(title, "identified_by_llm", timeout=timeout)
 
 
 def _scrape_all_terms(terms, per_term_limit=8):
@@ -304,6 +344,139 @@ def _lexical_score(query: str, cand: dict) -> float:
     return round(min(0.99, 0.4 + overlap * 0.12), 3)
 
 
+# ----------------------------------------------------------------------------
+# Identifikimi i filmit me LLM (Groq)
+# ----------------------------------------------------------------------------
+
+_LLM_SYSTEM_PROMPT = (
+    "You identify movies from vague or partial descriptions, like a film expert "
+    "helping someone who forgot the title. Reply with ONLY a JSON object, no "
+    "markdown and no explanation, in exactly this shape: "
+    '{"titles":[{"title":"Example Title","year":1999}],"keywords":["drama","genius"]}. '
+    "List up to 5 real films that best match the description, best match first. "
+    "Only include films you are confident exist. Never invent titles. If you are "
+    "not sure of any, return an empty titles list. keywords: 2 to 4 short genre or "
+    "theme words that describe the request."
+)
+
+
+def _parse_llm_movies(raw: str):
+    """Nxjerr titujt dhe fjalët kyçe nga përgjigja JSON e LLM-it."""
+    if not raw:
+        return None
+    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+    match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(0))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    titles = []
+    seen = set()
+    for entry in data.get("titles") or []:
+        if isinstance(entry, str):
+            title, year = entry.strip(), None
+        elif isinstance(entry, dict):
+            title = str(entry.get("title") or "").strip()
+            year = entry.get("year")
+        else:
+            continue
+        key = _norm_title(title)
+        if not title or key in seen:
+            continue
+        seen.add(key)
+        titles.append((title, year))
+
+    keywords = [str(k).strip() for k in (data.get("keywords") or []) if str(k).strip()][:4]
+    return {"titles": titles, "keywords": keywords}
+
+
+def _llm_identify_movies(description: str):
+    api_key = os.getenv("GROQ_API_KEY", "")
+    if not api_key:
+        logger.info("[SEMANTIC] GROQ_API_KEY not set, skipping LLM identification.")
+        return None
+
+    for model in MOVIE_LLM_MODELS:
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": _LLM_SYSTEM_PROMPT},
+                {"role": "user", "content": description},
+            ],
+            "temperature": 0.2,
+            "max_tokens": 800,
+        }
+        if "qwen3" in model:
+            body["reasoning_effort"] = "none"
+        elif "gpt-oss" in model:
+            body["reasoning_effort"] = "low"
+
+        req = urllib.request.Request(
+            GROQ_URL,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": "FalconAI/3.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=MOVIE_LLM_TIMEOUT) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            content = (
+                payload.get("choices", [{}])[0].get("message", {}).get("content", "") or ""
+            )
+            parsed = _parse_llm_movies(content)
+            if parsed is not None:
+                logger.info("[SEMANTIC] LLM '%s' identified: %s", model, parsed["titles"])
+                return parsed
+            logger.warning("[SEMANTIC] LLM '%s' returned unparseable output.", model)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")[:200]
+            logger.warning("[SEMANTIC] LLM '%s' failed (%s): %s", model, exc.code, detail)
+            if exc.code in (401, 429):
+                return None
+        except Exception as exc:
+            logger.warning("[SEMANTIC] LLM '%s' error: %s", model, exc)
+
+    return None
+
+
+def _norm_title(title: str) -> str:
+    t = re.sub(r"\(.*?\)", " ", (title or "").lower())
+    t = re.sub(r"[^a-z0-9 ]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return re.sub(r"^(the|a|an) ", "", t)
+
+
+def _verify_titles_on_tubi(titles):
+    """Kontrollon paralelisht cilat tituj gjenden në Tubi. Kthen {titull_i_normalizuar: kandidati}."""
+    found = {}
+    if not titles:
+        return found
+
+    with ThreadPoolExecutor(max_workers=min(len(titles), 4)) as executor:
+        futures = {executor.submit(_scrape_tubi_title, title): title for title, _ in titles}
+        for future in as_completed(futures):
+            wanted = _norm_title(futures[future])
+            try:
+                candidates = future.result(timeout=8)
+            except Exception as exc:
+                logger.warning("[SEMANTIC] Tubi verification failed for '%s': %s", futures[future], exc)
+                continue
+            for cand in candidates:
+                if _norm_title(cand.get("title")) == wanted:
+                    found[wanted] = cand
+                    break
+    return found
+
+
 class SemanticMovieEngine:
     def __init__(self):
         pass
@@ -312,6 +485,58 @@ class SemanticMovieEngine:
         if not query or not query.strip():
             return {"original_query": query, "results": []}
 
+        llm = _llm_identify_movies(query)
+        if llm and llm["titles"]:
+            return self._search_via_llm(query, llm, top_k)
+
+        return self._search_via_taxonomy(query, top_k)
+
+    def _search_via_llm(self, query: str, llm: dict, top_k: int):
+        titles = llm["titles"][: max(top_k, 1) + 2]
+        verified = _verify_titles_on_tubi(titles)
+
+        results = []
+        for i, (title, year) in enumerate(titles):
+            cand = verified.get(_norm_title(title))
+            if cand:
+                results.append({
+                    "title": cand.get("title") or title,
+                    "platform": "Tubi TV",
+                    "url": cand["url"],
+                    "description": cand.get("description", ""),
+                    "match_score": round(0.98 - 0.02 * i, 3),
+                    "matched_via_term": "identified_by_llm",
+                    "source": cand.get("source", "Tubi"),
+                    "verified_on_tubi": True,
+                    "year": year,
+                })
+            else:
+                results.append({
+                    "title": title,
+                    "platform": "Tubi TV",
+                    "url": f"https://tubitv.com/search/{urllib.parse.quote(title)}",
+                    "description": "",
+                    "match_score": round(0.8 - 0.03 * i, 3),
+                    "matched_via_term": "identified_by_llm",
+                    "source": "LLM identification (not verified on Tubi)",
+                    "verified_on_tubi": False,
+                    "year": year,
+                })
+
+        results.sort(key=lambda r: (not r["verified_on_tubi"], -r["match_score"]))
+
+        response = {
+            "original_query": query,
+            "concrete_terms_used": llm.get("keywords", []),
+            "results": results[:top_k],
+        }
+        if not any(r["verified_on_tubi"] for r in results[:top_k]):
+            response["note"] = (
+                "Titles were identified by AI; availability on Tubi could not be verified."
+            )
+        return response
+
+    def _search_via_taxonomy(self, query: str, top_k: int):
         concrete_terms = expand_query_to_search_terms(query, top_k=2)
         candidates = _scrape_all_terms(concrete_terms, per_term_limit=6)
 
@@ -382,6 +607,6 @@ class SemanticMovieEngine:
 
 if __name__ == "__main__":
     engine = SemanticMovieEngine()
-    q = "A film where the tragedy is internal, not physical — something that sits with you for days afterward"
+    q = "A mathematical genius works as a janitor at MIT and solves impossible equations on a blackboard"
     res = engine.search(q)
     print(json.dumps(res, indent=2))
