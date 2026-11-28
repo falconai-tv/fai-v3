@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import logging
 from flask import Flask, request, jsonify
 from flask_cors import CORS
@@ -93,12 +94,24 @@ except Exception as e:
     logger.error(f"Gabim gjatë ngarkimit të SemanticMovieEngine: {e}")
     semantic_movie_engine = None
 
+# Sa sekonda gjithsej mund të harxhohen duke provuar motorët e filmave.
+# Gunicorn e vret kërkesën pas 30s (nëse s'e ke ngritur --timeout).
+MOVIE_TIME_BUDGET = 20
+
 
 def _get_client_ip() -> str:
     forwarded = request.headers.get("X-Forwarded-For", "")
     if forwarded:
         return forwarded.split(",")[0].strip()
     return (request.remote_addr or "").strip()
+
+
+def _safe_int(value, default: int) -> int:
+    try:
+        number = int(value)
+        return number if number > 0 else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _is_noisy_movie_title(title: str) -> bool:
@@ -109,7 +122,11 @@ def _is_noisy_movie_title(title: str) -> bool:
 
 
 def _normalize_movie_item(item: dict) -> dict:
-    return {
+    reasoning = item.get("reasoning", item.get("matched_via_term", ""))
+    if reasoning == "identified_by_llm":
+        reasoning = "Identified by AI from your description"
+
+    normalized = {
         "title": item.get("title", ""),
         "platform": item.get("platform", "Tubi TV"),
         "url": item.get("url", ""),
@@ -117,8 +134,90 @@ def _normalize_movie_item(item: dict) -> dict:
         "source": item.get("source", "Tubi"),
         "score": item.get("score", item.get("match_score", 0)),
         "matched_keywords": item.get("matched_keywords", []),
-        "reasoning": item.get("reasoning", item.get("matched_via_term", "")),
+        "reasoning": reasoning,
     }
+    if "verified_on_tubi" in item:
+        normalized["verified_on_tubi"] = item["verified_on_tubi"]
+    if item.get("year"):
+        normalized["year"] = item["year"]
+    return normalized
+
+
+def _filter_noise(items):
+    return [r for r in (items or []) if not _is_noisy_movie_title(r.get("title", ""))]
+
+
+def _run_movie_engines(query: str, top_k: int):
+    """
+    Provon motorët e filmave me radhë; i pari që jep rezultate fiton.
+    1. SemanticMovieEngine (identifikon filmin me LLM, pastaj e kontrollon në Tubi)
+    2. TubiDescriptionFinder
+    3. AdvancedTubiSemanticEngine
+    Kthen (rezultatet, meta).
+    """
+    started = time.time()
+    tried = []
+    last_meta = {"engine": "none", "note": "No live movie candidates found."}
+
+    def out_of_time():
+        return time.time() - started > MOVIE_TIME_BUDGET
+
+    if semantic_movie_engine:
+        tried.append("SemanticMovieEngine")
+        try:
+            sem_res = semantic_movie_engine.search(query, top_k=top_k)
+            filtered = _filter_noise(sem_res.get("results"))
+            meta = {
+                "engine": "SemanticMovieEngine",
+                "concrete_terms_used": sem_res.get("concrete_terms_used", []),
+            }
+            if sem_res.get("note"):
+                meta["note"] = sem_res["note"]
+            if filtered:
+                meta["engines_tried"] = tried
+                return filtered, meta
+            meta["note"] = sem_res.get("note") or "No live Tubi movie candidates found."
+            last_meta = meta
+        except Exception as exc:
+            logger.error(f"SemanticMovieEngine failed: {exc}")
+
+    if tubi_finder and not out_of_time():
+        tried.append("TubiDescriptionFinder")
+        try:
+            res = tubi_finder.find_by_description(query, top_k=top_k)
+            filtered = _filter_noise(res.get("results"))
+            meta = {
+                "engine": "TubiDescriptionFinder",
+                "extracted_keywords": res.get("extracted_keywords", []),
+            }
+            if filtered:
+                meta["engines_tried"] = tried
+                return filtered, meta
+            last_meta = meta
+        except Exception as exc:
+            logger.error(f"TubiDescriptionFinder failed: {exc}")
+
+    if tubi_semantic and not out_of_time():
+        tried.append("AdvancedTubiSemanticEngine")
+        try:
+            sem_deep = tubi_semantic.search_tubi_deep(query, top_k=top_k)
+            filtered = _filter_noise(sem_deep.get("results"))
+            meta = {
+                "engine": "AdvancedTubiSemanticEngine",
+                "search_terms": sem_deep.get("search_terms"),
+                "cognitive_intent_vector": sem_deep.get("cognitive_intent_vector", {}),
+            }
+            if filtered:
+                meta["engines_tried"] = tried
+                return filtered, meta
+            last_meta = meta
+        except Exception as exc:
+            logger.error(f"AdvancedTubiSemanticEngine failed: {exc}")
+
+    last_meta["engines_tried"] = tried
+    if out_of_time():
+        last_meta["note"] = "Movie search stopped early to stay within the time limit."
+    return [], last_meta
 
 
 @app.route('/', methods=['GET'])
@@ -259,7 +358,7 @@ def handle_movie_find():
             or request.args.get('text')
             or ''
         ).strip()
-        top_k = int(request.args.get('top_k') or 3)
+        top_k = _safe_int(request.args.get('top_k'), 3)
     else:
         data = request.get_json(silent=True) or {}
         query = (
@@ -269,58 +368,16 @@ def handle_movie_find():
             or data.get('message')
             or ''
         ).strip()
-        top_k = int(data.get('top_k') or 3)
+        top_k = _safe_int(data.get('top_k'), 3)
 
     if not query:
         return jsonify({"status": "error", "message": "Missing movie description/query"}), 400
 
+    if not any([tubi_finder, tubi_semantic, semantic_movie_engine]):
+        return jsonify({"status": "error", "message": "No Tubi movie engine available"}), 500
+
     try:
-        raw_results = []
-        meta = {"engine": "none", "note": "No live movie candidates found."}
-
-        if tubi_finder:
-            res = tubi_finder.find_by_description(query, top_k=top_k)
-            filtered = [
-                r for r in (res.get("results") or [])
-                if not _is_noisy_movie_title(r.get("title", ""))
-            ]
-            meta = {
-                "engine": "TubiDescriptionFinder",
-                "extracted_keywords": res.get("extracted_keywords", []),
-            }
-            if filtered:
-                raw_results = filtered
-
-        if not raw_results and tubi_semantic:
-            sem_deep = tubi_semantic.search_tubi_deep(query, top_k=top_k)
-            filtered = [
-                r for r in (sem_deep.get("results") or [])
-                if not _is_noisy_movie_title(r.get("title", ""))
-            ]
-            meta = {
-                "engine": "AdvancedTubiSemanticEngine",
-                "search_terms": sem_deep.get("search_terms"),
-                "cognitive_intent_vector": sem_deep.get("cognitive_intent_vector", {}),
-            }
-            if filtered:
-                raw_results = filtered
-
-        if not raw_results and semantic_movie_engine:
-            sem_res = semantic_movie_engine.search(query, top_k=top_k)
-            filtered = [
-                r for r in (sem_res.get("results") or [])
-                if not _is_noisy_movie_title(r.get("title", ""))
-            ]
-            meta = {
-                "engine": "SemanticMovieEngine",
-                "concrete_terms_used": sem_res.get("concrete_terms_used", []),
-                "note": sem_res.get("note") or "No live Tubi movie candidates found.",
-            }
-            if filtered:
-                raw_results = filtered
-
-        if not any([tubi_finder, tubi_semantic, semantic_movie_engine]):
-            return jsonify({"status": "error", "message": "No Tubi movie engine available"}), 500
+        raw_results, meta = _run_movie_engines(query, top_k)
 
         results = [_normalize_movie_item(item) for item in raw_results[:top_k]]
         top_match = results[0] if results else None
