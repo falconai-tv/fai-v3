@@ -213,10 +213,10 @@ class TubiDescriptionFinder:
                         raw_url = str(item.get("url") or "").strip()
                         if raw_url.startswith("/"):
                             full_url = f"https://tubitv.com{raw_url}"
-                        elif raw_url.startswith("http"):
+                        elif "/movies/" in raw_url and raw_url.startswith("http"):
                             full_url = raw_url
                         else:
-                            full_url = f"https://tubitv.com/search/{urllib.parse.quote(title)}"
+                            full_url = ""
                         candidates.append({
                             "title": title,
                             "description": desc,
@@ -238,13 +238,10 @@ class TubiDescriptionFinder:
         return candidates
 
     def _fetch_tubi_description_for_title(self, title: str, current_url: str = "") -> tuple[str, str]:
-        target_url = (
-            current_url
-            if current_url.startswith("https://tubitv.com/movies/")
-            else f"https://tubitv.com/search/{urllib.parse.quote(title)}"
-        )
+        if not current_url.startswith("https://tubitv.com/movies/"):
+            return "", ""
         try:
-            raw_html = self._fetch_text(target_url, max_bytes=1_000_000, timeout=3)
+            raw_html = self._fetch_text(current_url, max_bytes=1_000_000, timeout=3)
             parser = _TubiMetaParser()
             parser.feed(raw_html)
 
@@ -255,16 +252,16 @@ class TubiDescriptionFinder:
                     resolved_url = (
                         f"https://tubitv.com{item_url}"
                         if item_url.startswith("/")
-                        else (item_url if item_url.startswith("http") else target_url)
+                        else (item_url if item_url.startswith("http") else current_url)
                     )
                     if desc:
                         return desc, resolved_url
 
             if parser.meta_desc:
-                return parser.meta_desc, target_url
+                return parser.meta_desc, current_url
         except Exception as exc:
             logger.debug("Tubi description lookup skipped for '%s': %s", title, exc)
-        return "", target_url
+        return "", current_url
 
     def _query_wikipedia_entries(self, search_query: str) -> list[dict]:
         api_url = (
@@ -302,7 +299,7 @@ class TubiDescriptionFinder:
             results.append({
                 "title": clean_title,
                 "description": snippet,
-                "url": f"https://tubitv.com/search/{urllib.parse.quote(clean_title)}",
+                "url": "",
                 "source": "Live Open Web / Wikipedia",
                 "is_explicit_media_page": is_explicit_media_page,
             })
@@ -401,7 +398,7 @@ class TubiDescriptionFinder:
             if norm_title in seen_titles or norm_title in NOISE_TITLES:
                 continue
 
-            if not cand.get("description"):
+            if not cand.get("description") and cand.get("url"):
                 tubi_desc, tubi_url = self._fetch_tubi_description_for_title(
                     cand["title"], cand.get("url", "")
                 )
@@ -422,6 +419,7 @@ class TubiDescriptionFinder:
                 "source": cand.get("source", "Live Search"),
                 "matched_keywords": matched_words,
                 "score": score,
+                "playable_in_webview": "/movies/" in (cand.get("url") or ""),
             })
 
         scored.sort(key=lambda x: x["score"], reverse=True)
