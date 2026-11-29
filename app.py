@@ -126,15 +126,21 @@ def _normalize_movie_item(item: dict) -> dict:
     if reasoning == "identified_by_llm":
         reasoning = "Identified by AI from your description"
 
+    url = item.get("url", "") or ""
+    playable_in_webview = bool(
+        item.get("playable_in_webview", "/movies/" in url)
+    )
+
     normalized = {
         "title": item.get("title", ""),
         "platform": item.get("platform", "Tubi TV"),
-        "url": item.get("url", ""),
+        "url": url,
         "description": item.get("description", ""),
         "source": item.get("source", "Tubi"),
         "score": item.get("score", item.get("match_score", 0)),
         "matched_keywords": item.get("matched_keywords", []),
         "reasoning": reasoning,
+        "playable_in_webview": playable_in_webview,
     }
     if "verified_on_tubi" in item:
         normalized["verified_on_tubi"] = item["verified_on_tubi"]
@@ -150,9 +156,9 @@ def _filter_noise(items):
 def _run_movie_engines(query: str, top_k: int):
     """
     Provon motorët e filmave me radhë; i pari që jep rezultate fiton.
-    1. SemanticMovieEngine (identifikon filmin me LLM, pastaj e kontrollon në Tubi)
-    2. TubiDescriptionFinder
-    3. AdvancedTubiSemanticEngine
+1. SemanticMovieEngine (identifikon filmin me LLM, pastaj e kontrollon në Tubi)
+2. TubiDescriptionFinder
+3. AdvancedTubiSemanticEngine
     Kthen (rezultatet, meta).
     """
     started = time.time()
