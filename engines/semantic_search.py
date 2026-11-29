@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from html.parser import HTMLParser
 
-logger = logging.getLogger("FalconAI.SemanticMovieEngine")
+logger = logging.getLogger("FalconAI.SemanticSearch")
 
 _model = None
 _EMBEDDINGS_DISABLED = False
@@ -31,48 +31,48 @@ CURATED_FALLBACK_BY_TAXONOMY = {
     "internal grief and loss": [
         {
             "title": "Manchester by the Sea",
-            "url": "https://tubitv.com/search/Manchester%20by%20the%20Sea",
+            "url": "",
             "matched_term": "internal grief and loss",
         },
         {
             "title": "Aftersun",
-            "url": "https://tubitv.com/search/Aftersun",
+            "url": "",
             "matched_term": "internal grief and loss",
         },
     ],
     "psychological drama": [
         {
             "title": "Black Swan",
-            "url": "https://tubitv.com/search/Black%20Swan",
+            "url": "",
             "matched_term": "psychological drama",
         },
         {
             "title": "Shutter Island",
-            "url": "https://tubitv.com/search/Shutter%20Island",
+            "url": "",
             "matched_term": "psychological drama",
         },
     ],
     "intellectual mystery thriller": [
         {
             "title": "Memento",
-            "url": "https://tubitv.com/search/Memento",
+            "url": "",
             "matched_term": "intellectual mystery thriller",
         },
         {
             "title": "Prisoners",
-            "url": "https://tubitv.com/search/Prisoners",
+            "url": "",
             "matched_term": "intellectual mystery thriller",
         },
     ],
     "slow atmospheric cinema": [
         {
             "title": "Blade Runner 2049",
-            "url": "https://tubitv.com/search/Blade%20Runner%202049",
+            "url": "",
             "matched_term": "slow atmospheric cinema",
         },
         {
             "title": "Drive",
-            "url": "https://tubitv.com/search/Drive",
+            "url": "",
             "matched_term": "slow atmospheric cinema",
         },
     ],
@@ -227,9 +227,11 @@ def _scrape_tubi(term: str, timeout: int = 4):
                 title = html.unescape(str(item.get("name") or "")).strip()
                 if not title:
                     continue
-                link = str(item.get("url") or url).strip()
-                if not link.startswith("http"):
+                link = str(item.get("url") or "").strip()
+                if link and not link.startswith("http"):
                     link = f"https://tubitv.com{link}"
+                if "/movies/" not in link:
+                    continue
                 candidates.append({
                     "title": title,
                     "description": html.unescape(str(item.get("description") or "")).strip(),
@@ -272,7 +274,7 @@ def _scrape_all_terms(terms, per_term_limit=8):
     seen = set()
     deduped = []
     for c in all_candidates:
-        if c["url"] not in seen:
+        if c["url"] and c["url"] not in seen:
             seen.add(c["url"])
             deduped.append(c)
 
@@ -310,15 +312,16 @@ class SemanticMovieEngine:
                 "results": [
                     {
                         "title": item["title"],
-                        "platform": "Tubi TV",
+                        "platform": "Identified Title",
                         "url": item["url"],
                         "match_score": 0.75,
                         "matched_via_term": item["matched_term"],
                         "source": "Curated Fallback",
+                        "playable_in_webview": False,
                     }
                     for item in fallback_items[:top_k]
                 ],
-                "note": "Used curated fallback because Tubi returned no direct candidates.",
+                "note": "Used curated fallback because Tubi returned no direct movie candidates.",
             }
 
         model = _get_model()
@@ -337,6 +340,7 @@ class SemanticMovieEngine:
                         "match_score": round(float(score), 3),
                         "matched_via_term": cand["matched_term"],
                         "source": cand.get("source", "Tubi"),
+                        "playable_in_webview": False,
                     }
                     for cand, score in ranked[:top_k]
                 ]
@@ -361,6 +365,7 @@ class SemanticMovieEngine:
                 "match_score": score,
                 "matched_via_term": cand["matched_term"],
                 "source": cand.get("source", "Tubi"),
+                "playable_in_webview": False,
             }
             for cand, score in ranked_lex[:top_k]
         ]
