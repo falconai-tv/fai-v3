@@ -159,9 +159,13 @@ class AdvancedTubiSemanticEngine:
                         if _is_noisy_title(title):
                             continue
                         desc = html.unescape(str(item.get("description") or "")).strip()
-                        url = str(item.get("url") or search_url).strip()
-                        if url.startswith("/"):
-                            url = f"https://tubitv.com{url}"
+                        raw_url = str(item.get("url") or "").strip()
+                        if raw_url.startswith("/"):
+                            url = f"https://tubitv.com{raw_url}"
+                        elif "/movies/" in raw_url and raw_url.startswith("http"):
+                            url = raw_url
+                        else:
+                            url = ""
                         scraped_candidates.append({
                             "title": title,
                             "description": desc,
@@ -212,14 +216,16 @@ class AdvancedTubiSemanticEngine:
             if any(word in corpus for word in ("drama", "psychological", "tragedy")):
                 score += 3.0
 
+            cand_url = cand.get("url") or ""
             scored_results.append({
                 "title": cand["title"],
                 "platform": "Tubi TV",
-                "url": cand["url"],
+                "url": cand_url,
                 "description": cand.get("description", ""),
                 "source": cand["source"],
                 "match_score": round(score, 2),
                 "reasoning": f"Mapped via cognitive intent vector ({search_terms}).",
+                "playable_in_webview": "/movies/" in cand_url,
             })
 
         scored_results.sort(key=lambda x: x["match_score"], reverse=True)
