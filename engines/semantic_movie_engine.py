@@ -465,13 +465,21 @@ def _verify_titles_on_tubi(titles):
         futures = {executor.submit(_scrape_tubi_title, title): title for title, _ in titles}
         for future in as_completed(futures):
             wanted = _norm_title(futures[future])
+            if not wanted:
+                continue
             try:
                 candidates = future.result(timeout=8)
             except Exception as exc:
                 logger.warning("[SEMANTIC] Tubi verification failed for '%s': %s", futures[future], exc)
                 continue
             for cand in candidates:
-                if _norm_title(cand.get("title")) == wanted:
+                cand_norm = _norm_title(cand.get("title"))
+                if not cand_norm:
+                    continue
+                is_match = cand_norm == wanted or (
+                    len(wanted) >= 4 and (wanted in cand_norm or cand_norm in wanted)
+                )
+                if is_match and "/movies/" in (cand.get("url") or ""):
                     found[wanted] = cand
                     break
     return found
@@ -508,18 +516,20 @@ class SemanticMovieEngine:
                     "matched_via_term": "identified_by_llm",
                     "source": cand.get("source", "Tubi"),
                     "verified_on_tubi": True,
+                    "playable_in_webview": False,
                     "year": year,
                 })
             else:
                 results.append({
                     "title": title,
-                    "platform": "Tubi TV",
-                    "url": f"https://tubitv.com/search/{urllib.parse.quote(title)}",
+                    "platform": "Identified Title",
+                    "url": "",
                     "description": "",
                     "match_score": round(0.8 - 0.03 * i, 3),
                     "matched_via_term": "identified_by_llm",
-                    "source": "LLM identification (not verified on Tubi)",
+                    "source": "LLM identification",
                     "verified_on_tubi": False,
+                    "playable_in_webview": False,
                     "year": year,
                 })
 
@@ -532,7 +542,7 @@ class SemanticMovieEngine:
         }
         if not any(r["verified_on_tubi"] for r in results[:top_k]):
             response["note"] = (
-                "Titles were identified by AI; availability on Tubi could not be verified."
+                "Titles were identified by AI, but no verified Tubi movie URL was found."
             )
         return response
 
@@ -570,6 +580,7 @@ class SemanticMovieEngine:
                         "match_score": round(float(score), 3),
                         "matched_via_term": cand["matched_term"],
                         "source": cand.get("source", "Tubi"),
+                        "playable_in_webview": False,
                     }
                     for cand, score in ranked[:top_k]
                 ]
@@ -595,6 +606,7 @@ class SemanticMovieEngine:
                 "match_score": score,
                 "matched_via_term": cand["matched_term"],
                 "source": cand.get("source", "Tubi"),
+                "playable_in_webview": False,
             }
             for cand, score in ranked_lex[:top_k]
         ]
